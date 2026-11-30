@@ -52,6 +52,8 @@ etag_support=false
 curl_output_format=""
 blocking_mode=""
 dns_upstreams=""
+# Whether the domain of an adlist is blocked by Pi-hole, by domain
+declare -A domain_blocked_cache=()
 
 # Check gravity temp directory
 if [ ! -d "${GRAVITY_TMPDIR}" ] || [ ! -w "${GRAVITY_TMPDIR}" ]; then
@@ -258,23 +260,9 @@ database_adlist_table_from_array() {
     rm -f "${tmpFile}" 2>/dev/null
 }
 
-# Check if a column with name ${2} exists in gravity table with name ${1}
-gravity_column_exists() {
-  output=$({ printf ".timeout 30000\\nSELECT EXISTS(SELECT * FROM pragma_table_info('%s') WHERE name='%s');\\n" "${1}" "${2}" | pihole-FTL sqlite3 -ni "${gravityTEMPfile}"; } 2>&1)
-  if [[ "${output}" == "1" ]]; then
-    return 0 # Bash 0 is success
-  fi
-
-  return 1 # Bash non-0 is failure
-}
-
 # Update number of domain on this list. We store this in the "old" database as all values in the new database will later be overwritten
+# The temporary database is always created from the current schema, which has this column
 database_adlist_number() {
-  # Only try to set number of domains when this field exists in the gravity database
-  if ! gravity_column_exists "adlist" "number"; then
-    return
-  fi
-
   output=$({ printf ".timeout 30000\\nUPDATE adlist SET number = %i, invalid_domains = %i WHERE id = %i;\\n" "${2}" "${3}" "${1}" | pihole-FTL sqlite3 -ni "${gravityTEMPfile}"; } 2>&1)
   status="$?"
 
@@ -286,12 +274,8 @@ database_adlist_number() {
 }
 
 # Update status of this list. We store this in the "old" database as all values in the new database will later be overwritten
+# The temporary database is always created from the current schema, which has this column
 database_adlist_status() {
-  # Only try to set the status when this field exists in the gravity database
-  if ! gravity_column_exists "adlist" "status"; then
-    return
-  fi
-
   output=$({ printf ".timeout 30000\\nUPDATE adlist SET status = %i WHERE id = %i;\\n" "${2}" "${1}" | pihole-FTL sqlite3 -ni "${gravityTEMPfile}"; } 2>&1)
   status="$?"
 
@@ -610,6 +594,50 @@ compareLists() {
   fi
 }
 
+# Check if the domain of an adlist is blocked by Pi-hole itself. Many lists are
+# hosted on the same domain, so the answer is remembered for the rest of the run.
+# Returns 0 when the domain is blocked
+gravity_domain_is_blocked() {
+  local domain="${1}" ip blocked=false
+
+  if [[ -n "${domain_blocked_cache[${domain}]:-}" ]]; then
+    [[ "${domain_blocked_cache[${domain}]}" == true ]]
+    return
+  fi
+
+  if [[ -z "${blocking_mode}" ]]; then
+    blocking_mode="$(getFTLConfigValue dns.blocking.mode)"
+  fi
+  case "${blocking_mode}" in
+  "IP-NODATA-AAAA" | "IP")
+    # Get IP address of this domain
+    ip="$(dig "${domain}" +short)"
+    # Check if this IP matches any IP of the system
+    if [[ -n "${ip}" && $(grep -Ec "inet(|6) ${ip}" <<<"$(ip a)") -gt 0 ]]; then
+      blocked=true
+    fi
+    ;;
+  "NXDOMAIN")
+    if [[ $(dig "${domain}" | grep "NXDOMAIN" -c) -ge 1 ]]; then
+      blocked=true
+    fi
+    ;;
+  "NODATA")
+    if [[ $(dig "${domain}" | grep "NOERROR" -c) -ge 1 ]] && [[ -z $(dig +short "${domain}") ]]; then
+      blocked=true
+    fi
+    ;;
+  "NULL" | *)
+    if [[ $(dig "${domain}" +short | grep "0.0.0.0" -c) -ge 1 ]]; then
+      blocked=true
+    fi
+    ;;
+  esac
+
+  domain_blocked_cache["${domain}"]="${blocked}"
+  [[ "${blocked}" == true ]]
+}
+
 # Determine, once, the "-w" format that curl uses to report the HTTP status code
 # and error message. The result is stored in ${curl_output_format}
 set_curl_output_format() {
@@ -697,34 +725,9 @@ gravity_DownloadBlocklistFromUrl() {
   # Check if this domain is blocked by Pi-hole but only if the domain is not a
   # local file or empty
   if [[ ${url} != "file"* ]] && [[ -n "${domain}" ]]; then
-    if [[ -z "${blocking_mode}" ]]; then
-      blocking_mode="$(getFTLConfigValue dns.blocking.mode)"
+    if gravity_domain_is_blocked "${domain}"; then
+      blocked=true
     fi
-    case "${blocking_mode}" in
-    "IP-NODATA-AAAA" | "IP")
-      # Get IP address of this domain
-      ip="$(dig "${domain}" +short)"
-      # Check if this IP matches any IP of the system
-      if [[ -n "${ip}" && $(grep -Ec "inet(|6) ${ip}" <<<"$(ip a)") -gt 0 ]]; then
-        blocked=true
-      fi
-      ;;
-    "NXDOMAIN")
-      if [[ $(dig "${domain}" | grep "NXDOMAIN" -c) -ge 1 ]]; then
-        blocked=true
-      fi
-      ;;
-    "NODATA")
-      if [[ $(dig "${domain}" | grep "NOERROR" -c) -ge 1 ]] && [[ -z $(dig +short "${domain}") ]]; then
-        blocked=true
-      fi
-      ;;
-    "NULL" | *)
-      if [[ $(dig "${domain}" +short | grep "0.0.0.0" -c) -ge 1 ]]; then
-        blocked=true
-      fi
-      ;;
-    esac
 
     if [[ "${blocked}" == true ]]; then
       # Get first defined upstream server
@@ -1096,16 +1099,18 @@ gravity_optimize() {
 timeit(){
   local start_time end_time elapsed_time ret
 
+  # Only measure the time when it is going to be displayed
+  if [[ "${timed:-}" != true ]]; then
+    "$@"
+    return
+  fi
+
   # Capture the start time
   start_time=$(date +%s%3N)
 
   # Execute the command passed as arguments
   "$@"
   ret=$?
-
-  if [[ "${timed:-}" != true ]]; then
-    return ${ret}
-  fi
 
   # Capture the end time
   end_time=$(date +%s%3N)

@@ -510,3 +510,34 @@ teardown() {
     assert_line --partial "${CROSS} List download failed: no cached list available"
     assert_line --partial "${TICK} Done."
 }
+
+@test "Gravity checks only once whether the domain shared by several lists is blocked" {
+    # The same fake dig as above, logging every call
+    run bash -c "
+        mkdir -p /tmp/fakedig
+        printf '%s\n' '#!/bin/bash' \
+            'echo \"\$*\" >> /tmp/fakedig/calls' \
+            'if [[ \"\$1\" == @* ]]; then echo \";; no servers could be reached\"; exit 9; fi' \
+            'echo 0.0.0.0' > /tmp/fakedig/dig
+        chmod 755 /tmp/fakedig /tmp/fakedig/dig
+        # gravity runs as the pihole user, which has to be able to log the calls
+        touch /tmp/fakedig/calls
+        chmod 666 /tmp/fakedig/calls
+        source /opt/pihole/utils.sh
+        setFTLConfigValue 'dns.upstreams' '[\"192.0.2.1\"]' > /dev/null
+        /opt/pihole/gravity.sh --newdb
+        /opt/pihole/gravity.sh --addadlist 'https://blocked.example.com/list1.txt'
+        pihole-FTL sqlite3 /etc/pihole/gravity.db \"INSERT INTO adlist (address, enabled) VALUES ('https://blocked.example.com/list2.txt', 1);\"
+        PATH=\"/tmp/fakedig:\${PATH}\" pihole -g
+    "
+    local checks upstream_lookups
+    # Checks of the domain itself (the lookups through the upstream server start with @)
+    checks="$(grep -c '^blocked.example.com ' /tmp/fakedig/calls)"
+    upstream_lookups="$(grep -c '^@192.0.2.1 ' /tmp/fakedig/calls)"
+    rm -rf /tmp/fakedig
+    assert_success
+    # Both lists are reported as blocked, but the domain is only checked once
+    assert_equal "$(grep -c "blocked.example.com is blocked by one of your lists" <<<"${output}")" 2
+    assert_equal "${checks}" 1
+    assert_equal "${upstream_lookups}" 2
+}
