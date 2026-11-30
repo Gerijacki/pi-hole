@@ -45,6 +45,10 @@ pihole -r
 .br
 \fBpihole\fR \fBapi\fR [verbose] endpoint
 .br
+\fBpihole\fR \fBtheme\fR (\fBlist\fR|\fBinfo\fR id|\fBvalidate\fR id|directory|\fBremove\fR id)
+.br
+\fBpihole\fR \fBtheme\fR \fBinstall\fR (url|file.zip) [\fB\-\-sha256\fR hash] [\fB\-\-yes\fR]
+.br
 \fBpihole\fR \fBhelp\fR
 .br
 .SH "DESCRIPTION"
@@ -211,6 +215,28 @@ Available commands and options:
     Update the lists WITHOUT flushing the cache or restarting the DNS server
 .br
 
+\fBtheme\fR [command]
+.br
+    Manage community themes of the web interface. A theme package is a
+    .zip file with a theme.conf, a theme.css and optional images and fonts.
+    Themes are installed in /etc/pihole/themes
+.br
+    (commands):
+.br
+      list              List the installed themes
+.br
+      info id           Show the details of an installed theme
+.br
+      validate target   Check an installed theme (id) or an unpacked theme
+                        (directory)
+.br
+      install source    Install a theme from an https URL or a local .zip
+                        file. Use --sha256 to check the package, or --yes
+                        to accept the hash that is shown
+.br
+      remove id         Remove an installed theme
+.br
+
 \fBcheckout\fR [repo] [branch]
 .br
     Switch Pi-hole subsystems to a different GitHub branch
@@ -321,6 +347,11 @@ Switching Pi-hole subsystem branches
 .br
     Flush information stored in Pi-hole's network table
     Add '--arp' to additionally flush the ARP table
+.br
+
+\fBpihole theme install https://example.com/midnight.zip --sha256 <hash>\fR
+.br
+    Install a community theme after checking the hash of the package
 .br
 
 \fBpihole api stats/summary\fR

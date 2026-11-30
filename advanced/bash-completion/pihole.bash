@@ -3,7 +3,7 @@
 # Bash completion script for pihole
 #
 _pihole() {
-    local cur prev prev2 opts opts_lists opts_checkout opts_debug opts_logging opts_query opts_update opts_networkflush
+    local cur prev prev2 opts opts_lists opts_checkout opts_debug opts_logging opts_query opts_update opts_networkflush opts_theme
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
@@ -11,7 +11,7 @@ _pihole() {
 
     case "${prev}" in
         "pihole")
-            opts="allow allow-regex allow-wild deny checkout debug disable enable flush help logging query repair regex reloaddns reloadlists setpassword status tail uninstall updateGravity updatePihole version wildcard networkflush api"
+            opts="allow allow-regex allow-wild deny checkout debug disable enable flush help logging query repair regex reloaddns reloadlists setpassword status tail uninstall updateGravity updatePihole version wildcard networkflush api theme"
             mapfile -t COMPREPLY < <(compgen -W "${opts}" -- "${cur}")
         ;;
         "allow"|"deny"|"wildcard"|"regex"|"allow-regex"|"allow-wild")
@@ -21,6 +21,15 @@ _pihole() {
         "checkout")
             opts_checkout="core ftl web master dev"
             mapfile -t COMPREPLY < <(compgen -W "${opts_checkout}" -- "${cur}")
+        ;;
+        "theme")
+            opts_theme="list info validate install remove"
+            mapfile -t COMPREPLY < <(compgen -W "${opts_theme}" -- "${cur}")
+        ;;
+        "install")
+            if [[ "${prev2}" == "theme" ]]; then
+                mapfile -t COMPREPLY < <(compgen -W "--sha256 --yes" -- "${cur}")
+            fi
         ;;
         "debug")
             opts_debug="-a"
