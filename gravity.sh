@@ -54,6 +54,12 @@ blocking_mode=""
 dns_upstreams=""
 # Whether the domain of an adlist is blocked by Pi-hole, by domain
 declare -A domain_blocked_cache=()
+# Number of adlists that are downloaded at the same time (1: one after the other)
+parallel_downloads="${GRAVITY_PARALLEL_DOWNLOADS:-4}"
+# Background downloads: their process IDs and the next list to start
+gravity_worker_pids=()
+gravity_next_worker=0
+gravity_worker_prefix=""
 
 # Check gravity temp directory
 if [ ! -d "${GRAVITY_TMPDIR}" ] || [ ! -w "${GRAVITY_TMPDIR}" ]; then
@@ -513,8 +519,32 @@ gravity_DownloadBlocklists() {
     etag_support=true
   fi
 
+  # Number of lists that are downloaded at the same time. With 1 they are
+  # downloaded one after the other.
+  local parallel="${parallel_downloads}"
+  if [[ ! "${parallel}" =~ ^[0-9]+$ ]] || [[ "${parallel}" -lt 1 ]]; then
+    parallel=1
+  fi
+  gravity_worker_prefix="${GRAVITY_TMPDIR}/gravity.worker.$$"
+  gravity_worker_pids=()
+  gravity_next_worker=0
+
+  if [[ "${parallel}" -gt 1 ]]; then
+    # The downloads run in background processes, which cannot hand values back
+    # to this one. Find out what they need to know once, here.
+    set_curl_output_format
+    for ((i = 0; i < "${#sources[@]}"; i++)); do
+      if [[ "${sources[${i}]}" != "file"* ]] && [[ -n "${sourceDomains[${i}]}" ]]; then
+        gravity_domain_is_blocked "${sourceDomains[${i}]}" || true
+      fi
+    done
+  fi
+
   # Loop through $sources and download each one
   for ((i = 0; i < "${#sources[@]}"; i++)); do
+    # Keep the downloads of the next lists going while this one is processed
+    gravity_start_workers "$((i + parallel - 1))" "${parallel}"
+
     url="${sources[${i}]}"
     domain="${sourceDomains[${i}]}"
     id="${sourceIDs[${i}]}"
@@ -551,16 +581,13 @@ gravity_DownloadBlocklists() {
     fi
 
     echo -e "  ${INFO} Target: ${url}"
-    local regex check_url
-    # Check for characters NOT allowed in URLs
-    regex="[^a-zA-Z0-9:/?&%=~._()-;]"
 
-    # this will remove first @ that is after schema and before domain
-    # \1 is optional schema, \2 is userinfo
-    check_url="$(sed -re 's#([^:/]*://)?([^/]+)@#\1\2#' <<<"${url}")"
-
-    if [[ "${check_url}" =~ ${regex} ]]; then
+    if ! gravity_url_is_valid "${url}"; then
       echo -e "  ${CROSS} Invalid Target"
+    elif [[ -n "${gravity_worker_pids[${i}]:-}" ]]; then
+      # This list was downloaded in the background, show what happened and store it
+      gravity_collect_worker "${i}"
+      timeit gravity_process_list "${url}" "${sourceIDs[${i}]}" "${saveLocation}" "${adlist_type}"
     else
       timeit gravity_DownloadBlocklistFromUrl "${url}" "${sourceIDs[${i}]}" "${saveLocation}" "${compression}" "${adlist_type}" "${domain}"
     fi
@@ -568,6 +595,82 @@ gravity_DownloadBlocklists() {
   done
 
   DownloadBlocklists_done=true
+}
+
+# Check that the URL of an adlist does not contain characters that are not allowed
+gravity_url_is_valid() {
+  local url="${1}" regex check_url
+  # Check for characters NOT allowed in URLs
+  regex="[^a-zA-Z0-9:/?&%=~._()-;]"
+
+  # this will remove first @ that is after schema and before domain
+  # \1 is optional schema, \2 is userinfo
+  check_url="$(sed -re 's#([^:/]*://)?([^/]+)@#\1\2#' <<<"${url}")"
+
+  [[ ! "${check_url}" =~ ${regex} ]]
+}
+
+# Start the download of the lists up to the one with index ${1} in the background,
+# unless they are downloaded one by one (${2} is 1). The output and the result of
+# each download are kept in files and shown, in order, by gravity_collect_worker.
+# Lists that are read from a file, and lists that cannot be saved or have an
+# invalid URL, are handled by the main process.
+gravity_start_workers() {
+  local limit="${1}" i url domain saveLocation adlist_type
+  if [[ "${2}" -le 1 ]]; then
+    return 0
+  fi
+
+  for ((; gravity_next_worker <= limit && gravity_next_worker < ${#sources[@]}; gravity_next_worker++)); do
+    i="${gravity_next_worker}"
+    url="${sources[${i}]}"
+    domain="${sourceDomains[${i}]}"
+    saveLocation="${listsCacheDir}/list.${sourceIDs[${i}]}.${domain}.${domainsExtension}"
+
+    if [[ "${url}" == "file"* ]] || ! gravity_url_is_valid "${url}" ||
+      [[ ! -w "$(dirname -- "${saveLocation}")" ]] ||
+      { [[ -e "${saveLocation}" ]] && [[ ! -w "${saveLocation}" ]]; }; then
+      continue
+    fi
+
+    if [[ "${sourceTypes[${i}]}" -eq "0" ]]; then
+      adlist_type="gravity"
+    else
+      adlist_type="antigravity"
+    fi
+
+    (
+      # The lock of this gravity run must not be held by a download that outlives it
+      if [[ -n "${gravity_lock_fd:-}" ]]; then
+        exec {gravity_lock_fd}>&-
+      fi
+      gravity_fetch_list "${url}" "${sourceIDs[${i}]}" "${saveLocation}" "${compression}" "${adlist_type}" "${domain}" \
+        </dev/null >"${gravity_worker_prefix}.${i}.msg" 2>&1
+      printf '%s\n' "${fetch_listCurlBuffer}" "${fetch_httpCode}" "${fetch_success}" >"${gravity_worker_prefix}.${i}.res"
+    ) &
+    gravity_worker_pids[i]=$!
+  done
+}
+
+# Wait for the download of list ${1}, show its output and load its result
+gravity_collect_worker() {
+  local i="${1}"
+  wait "${gravity_worker_pids[${i}]}" 2>/dev/null
+  gravity_worker_pids[i]=""
+
+  cat -- "${gravity_worker_prefix}.${i}.msg" 2>/dev/null
+
+  # A download that did not finish leaves no result, which counts as a failure
+  fetch_listCurlBuffer=""
+  fetch_httpCode=""
+  fetch_success=""
+  {
+    IFS= read -r fetch_listCurlBuffer
+    IFS= read -r fetch_httpCode
+    IFS= read -r fetch_success
+  } <"${gravity_worker_prefix}.${i}.res" 2>/dev/null
+
+  rm -f "${gravity_worker_prefix}.${i}.msg" "${gravity_worker_prefix}.${i}.res"
 }
 
 compareLists() {
@@ -672,7 +775,7 @@ set_curl_output_format() {
 }
 
 # Download specified URL and perform checks on HTTP status and file content
-gravity_DownloadBlocklistFromUrl() {
+gravity_fetch_list() {
   local url="${1}" adlistID="${2}" saveLocation="${3}" compression="${4}" gravity_type="${5}" domain="${6}"
   local listCurlBuffer str curlOutput httpCode curlErrorMsg="" curlExitCode="" curlOutputFormat=""
   local success="" ip dig_output file_path ip_addr port blocked=false download=true
@@ -875,6 +978,20 @@ gravity_DownloadBlocklistFromUrl() {
     esac
   fi
 
+  # Hand the result of the download over to gravity_process_list. This is a
+  # separate step because the download may run in a background process, which
+  # cannot set variables of the main process
+  fetch_listCurlBuffer="${listCurlBuffer}"
+  fetch_httpCode="${httpCode}"
+  fetch_success="${success}"
+}
+
+# Store the result of a download in the gravity database. This always runs in the
+# main process, one list after the other, and uses the result of gravity_fetch_list
+gravity_process_list() {
+  local url="${1}" adlistID="${2}" saveLocation="${3}" gravity_type="${4}"
+  local listCurlBuffer="${fetch_listCurlBuffer}" httpCode="${fetch_httpCode}" success="${fetch_success}"
+
   local done="false"
   # Determine if the blocklist was downloaded and saved correctly
   if [[ "${success}" == true ]]; then
@@ -923,6 +1040,12 @@ gravity_DownloadBlocklistFromUrl() {
   fi
 }
 
+# Download specified URL and perform checks on HTTP status and file content
+gravity_DownloadBlocklistFromUrl() {
+  gravity_fetch_list "$@"
+  gravity_process_list "${1}" "${2}" "${3}" "${5}"
+}
+
 # Report number of entries in a table
 gravity_Table_Count() {
   local table="${1}"
@@ -966,6 +1089,19 @@ gravity_Cleanup() {
 
   str="Cleaning up stray matter"
   echo -ne "  ${INFO} ${str}..."
+
+  # Stop the downloads that are still running in the background. Background jobs
+  # ignore Ctrl-C, so stop their curl process as well.
+  local worker_pid
+  for worker_pid in "${gravity_worker_pids[@]}"; do
+    if [[ -n "${worker_pid}" ]]; then
+      pkill -P "${worker_pid}" 2>/dev/null
+      kill "${worker_pid}" 2>/dev/null
+    fi
+  done
+  if [[ -n "${gravity_worker_prefix}" ]]; then
+    rm -f "${gravity_worker_prefix}".*.msg "${gravity_worker_prefix}".*.res 2>/dev/null
+  fi
 
   # Delete tmp content generated by Gravity
   rm -f "${piholeDir}"/pihole.*.txt 2>/dev/null

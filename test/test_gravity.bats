@@ -541,3 +541,127 @@ teardown() {
     assert_equal "${checks}" 1
     assert_equal "${upstream_lookups}" 2
 }
+
+# A local web server that answers every request after a delay. Each list contains
+# one domain named after it. Usage: start_slow_server <delay in seconds>
+start_slow_server() {
+    cat > /tmp/slowsrv.py <<'PY'
+import sys, time
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+delay = float(sys.argv[2])
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(delay)
+        body = ("%s.example\n" % self.path.strip("/").replace(".txt", "")).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+    python3 /tmp/slowsrv.py 18080 "${1}" > /dev/null 2>&1 3>&- &
+    echo $! > /tmp/slowsrv.pid
+    # Wait until the server answers
+    for _ in $(seq 1 50); do
+        (exec 3<>/dev/tcp/127.0.0.1/18080) 2>/dev/null && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+stop_slow_server() {
+    kill "$(cat /tmp/slowsrv.pid 2>/dev/null)" 2>/dev/null
+    rm -f /tmp/slowsrv.py /tmp/slowsrv.pid
+}
+
+# Create a new gravity database with ${1} lists on the local web server
+create_local_lists() {
+    run bash -c "
+        source /opt/pihole/utils.sh
+        /opt/pihole/gravity.sh --newdb
+        pihole-FTL sqlite3 /etc/pihole/gravity.db \"DELETE FROM adlist;\"
+        for n in \$(seq 1 ${1}); do
+            pihole-FTL sqlite3 /etc/pihole/gravity.db \"INSERT INTO adlist (address, enabled) VALUES ('http://127.0.0.1:18080/list\${n}.txt', 1);\"
+        done
+    "
+    assert_success
+}
+
+# Run gravity with ${1} downloads at the same time, the output goes to ${2} and
+# the number of seconds it took to ${3}
+run_gravity_with() {
+    local start end
+    start=$(date +%s.%N)
+    GRAVITY_PARALLEL_DOWNLOADS="${1}" pihole -g > "${2}" 2>&1
+    end=$(date +%s.%N)
+    printf '%s\n' "$(echo "${end} - ${start}" | bc)" > "${3}"
+}
+
+@test "Gravity downloads several lists at the same time with the same result" {
+    command -v python3 > /dev/null || skip "python3 is not installed in this test image"
+    start_slow_server 2
+    create_local_lists 6
+
+    run_gravity_with 1 /tmp/gravity-seq.out /tmp/gravity-seq.time
+    seq_lists="$(pihole-FTL sqlite3 /etc/pihole/gravity.db "SELECT id, status, number FROM adlist ORDER BY id;")"
+    seq_domains="$(pihole-FTL sqlite3 /etc/pihole/gravity.db "SELECT domain FROM gravity ORDER BY domain;")"
+
+    # The cached lists of the previous run would be reported as unchanged, start over
+    rm -rf /etc/pihole/gravity.db /etc/pihole/listsCache
+    create_local_lists 6
+    run_gravity_with 3 /tmp/gravity-par.out /tmp/gravity-par.time
+    par_lists="$(pihole-FTL sqlite3 /etc/pihole/gravity.db "SELECT id, status, number FROM adlist ORDER BY id;")"
+    par_domains="$(pihole-FTL sqlite3 /etc/pihole/gravity.db "SELECT domain FROM gravity ORDER BY domain;")"
+
+    seq_time="$(cat /tmp/gravity-seq.time)"
+    par_time="$(cat /tmp/gravity-par.time)"
+    echo "sequential: ${seq_time}s, 3 at a time: ${par_time}s" >&3
+    stop_slow_server
+
+    # Same lists and domains in the database
+    assert_equal "${par_lists}" "${seq_lists}"
+    assert_equal "${par_domains}" "${seq_domains}"
+    assert_equal "$(grep -c "list[0-9]*.txt" /tmp/gravity-par.out)" 6
+    # The targets are shown in the order of the lists
+    assert_equal "$(grep -o "list[0-9].txt" /tmp/gravity-par.out | tr '\n' ' ')" "list1.txt list2.txt list3.txt list4.txt list5.txt list6.txt "
+    run grep -c "Retrieval successful" /tmp/gravity-par.out
+    assert_output 6
+    # Six lists of two seconds take at least 12 seconds one after the other
+    assert [ "$(echo "${seq_time} > 11" | bc)" = 1 ]
+    assert [ "$(echo "${par_time} < ${seq_time} - 4" | bc)" = 1 ]
+    rm -f /tmp/gravity-seq.* /tmp/gravity-par.*
+}
+
+@test "Gravity leaves nothing behind when it is stopped while lists are downloading" {
+    command -v python3 > /dev/null || skip "python3 is not installed in this test image"
+    start_slow_server 30
+    create_local_lists 4
+
+    # Start gravity and stop it with Ctrl-C once the first download is running
+    GRAVITY_PARALLEL_DOWNLOADS=3 pihole -g > /tmp/gravity-int.out 2>&1 3>&- &
+    gravity_pid=$!
+    for _ in $(seq 1 100); do
+        grep -q "Target: http://127.0.0.1:18080/list1.txt" /tmp/gravity-int.out 2>/dev/null && break
+        sleep 0.2
+    done
+    sleep 1
+    # Gravity (not the shell that started it) has to get the signal
+    pkill -INT -f "/opt/pihole/gravity.sh -g" || kill -INT "${gravity_pid}"
+    wait "${gravity_pid}" || true
+    sleep 1
+
+    # (the [c] keeps pgrep from matching its own command line)
+    run bash -c "ps -eo pid,args | grep '[c]url.*127.0.0.1:18080' || true"
+    assert_output ""
+    run bash -c "ls /tmp/*.phgpb /tmp/gravity.worker.* 2>/dev/null || true"
+    assert_output ""
+    # The lock is released: a new run can start
+    stop_slow_server
+    start_slow_server 0
+    run pihole -g
+    refute_line --partial "Another gravity run is in progress"
+    stop_slow_server
+    rm -f /tmp/gravity-int.out
+}
